@@ -1,0 +1,596 @@
+#!/bin/bash
+#
+# k8s-pod — Unified CLI for SSH tunneling into K8s devcontainer pods
+#
+# Commands:
+#   install    One-time SSH setup (keys, setup-ssh.sh, ~/.ssh/config)
+#   bootstrap  Install Node + Claude Code in pod, auto-open OAuth URL
+#   up         Start sshd in pod + port-forward loop
+#   down       Stop port-forward
+#   restart    down + up
+#   status     Show current state
+#   ssh        SSH into pod as 'dev'
+#   shell      kubectl exec into pod as root
+#   logs       Tail port-forward log
+#   doctor     Diagnose environment
+#   help       Show help
+#
+
+set -e
+
+# ────────── 설정 ──────────
+# 환경변수로 덮어쓰거나, 아래 기본값을 본인 환경에 맞게 수정하세요.
+NAMESPACE="${K8S_POD_NAMESPACE:-your-namespace}"
+DEPLOY_LABEL="${K8S_POD_LABEL:-app=devcontainer,username=your-name}"
+LOCAL_PORT="${K8S_POD_LOCAL_PORT:-2222}"
+SSH_ALIAS="${K8S_POD_SSH_ALIAS:-k8s-dev}"
+
+STATE_DIR="$HOME/.k8s-pod"
+LOG_FILE="$STATE_DIR/forward.log"
+PID_FILE="$STATE_DIR/forward.pid"
+POD_CACHE="$STATE_DIR/pod"
+
+mkdir -p "$STATE_DIR"
+
+# ────────── 색상 ──────────
+if [ -t 1 ]; then
+    C_GREEN=$'\033[32m'; C_RED=$'\033[31m'; C_YELLOW=$'\033[33m'
+    C_BLUE=$'\033[34m'; C_DIM=$'\033[2m'; C_BOLD=$'\033[1m'; C_RESET=$'\033[0m'
+else
+    C_GREEN=""; C_RED=""; C_YELLOW=""; C_BLUE=""; C_DIM=""; C_BOLD=""; C_RESET=""
+fi
+
+ok()    { echo "${C_GREEN}✓${C_RESET} $*"; }
+info()  { echo "${C_BLUE}→${C_RESET} $*"; }
+warn()  { echo "${C_YELLOW}!${C_RESET} $*"; }
+err()   { echo "${C_RED}✗${C_RESET} $*" >&2; }
+dim()   { echo "${C_DIM}$*${C_RESET}"; }
+
+# ────────── 헬퍼 ──────────
+find_pod() {
+    kubectl get pod -n "$NAMESPACE" -l "$DEPLOY_LABEL" \
+        -o jsonpath='{.items[0].metadata.name}' 2>/dev/null
+}
+
+port_in_use() {
+    lsof -tiTCP:"$LOCAL_PORT" -sTCP:LISTEN >/dev/null 2>&1
+}
+
+loop_running() {
+    pgrep -f "k8s-pod-forward-loop" >/dev/null 2>&1
+}
+
+cleanup_port() {
+    pkill -f "k8s-pod-forward-loop" 2>/dev/null || true
+    pkill -f "port-forward.*$LOCAL_PORT:22" 2>/dev/null || true
+    if port_in_use; then
+        lsof -tiTCP:"$LOCAL_PORT" -sTCP:LISTEN | xargs kill -9 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+    sleep 1
+}
+
+require_port_free() {
+    if port_in_use; then
+        err "Port $LOCAL_PORT still in use:"
+        lsof -iTCP:"$LOCAL_PORT" -sTCP:LISTEN >&2
+        exit 1
+    fi
+}
+
+require_up() {
+    if ! port_in_use; then
+        warn "Port $LOCAL_PORT not listening. Running 'k8s-pod up' first..."
+        cmd_up
+        echo
+    fi
+}
+
+# ────────── 커맨드: up ──────────
+cmd_up() {
+    info "Finding pod..."
+    local pod
+    pod=$(find_pod)
+    if [ -z "$pod" ]; then
+        err "No pod found with label: $DEPLOY_LABEL in namespace $NAMESPACE"
+        exit 1
+    fi
+    echo "  Pod: ${C_BOLD}$pod${C_RESET}"
+    echo "$pod" > "$POD_CACHE"
+
+    info "Running setup-ssh.sh in pod..."
+    if ! kubectl exec -n "$NAMESPACE" "$pod" -- test -f /root/setup-ssh.sh 2>/dev/null; then
+        err "/root/setup-ssh.sh not found in pod."
+        echo "   Run '${C_BOLD}k8s-pod install${C_RESET}' first."
+        exit 1
+    fi
+    kubectl exec -n "$NAMESPACE" "$pod" -- bash /root/setup-ssh.sh
+
+    info "Cleaning up port $LOCAL_PORT..."
+    cleanup_port
+    require_port_free
+
+    info "Starting port-forward loop..."
+    : > "$LOG_FILE"
+    (
+        exec -a "k8s-pod-forward-loop" bash -c '
+            while true; do
+                kubectl port-forward -n "'"$NAMESPACE"'" "pod/'"$pod"'" "'"$LOCAL_PORT"':22" 2>&1 | \
+                    sed "s/^/[fwd] /"
+                echo "[fwd] Disconnected. Reconnecting in 3s..."
+                sleep 3
+            done
+        ' >> "$LOG_FILE" 2>&1
+    ) &
+    echo $! > "$PID_FILE"
+
+    local waited=0
+    while [ $waited -lt 10 ]; do
+        if port_in_use; then break; fi
+        sleep 1; waited=$((waited + 1))
+    done
+
+    if ! port_in_use; then
+        err "Port-forward failed to start. Check: ${C_BOLD}k8s-pod logs${C_RESET}"
+        exit 1
+    fi
+
+    echo
+    ok "${C_BOLD}Ready!${C_RESET}"
+    echo "  SSH:    ${C_BOLD}k8s-pod ssh${C_RESET}   or   ${C_BOLD}ssh $SSH_ALIAS${C_RESET}"
+    echo "  Stop:   ${C_BOLD}k8s-pod down${C_RESET}"
+    echo "  Logs:   ${C_BOLD}k8s-pod logs${C_RESET}"
+    echo
+    dim "  Claude Desktop → Code → SSH: $SSH_ALIAS → folder: /home/dev/workspace"
+}
+
+# ────────── 커맨드: down ──────────
+cmd_down() {
+    info "Stopping port-forward loop..."
+    if loop_running; then
+        cleanup_port
+        ok "Loop stopped"
+    else
+        dim "  (no loop running)"
+        cleanup_port
+    fi
+
+    if port_in_use; then
+        err "Port $LOCAL_PORT still in use:"
+        lsof -iTCP:"$LOCAL_PORT" -sTCP:LISTEN >&2
+        exit 1
+    fi
+    ok "Port $LOCAL_PORT is free"
+}
+
+# ────────── 커맨드: status ──────────
+cmd_status() {
+    echo "${C_BOLD}Config${C_RESET}"
+    echo "  Namespace:  $NAMESPACE"
+    echo "  Label:      $DEPLOY_LABEL"
+    echo "  Local port: $LOCAL_PORT"
+    echo "  SSH alias:  $SSH_ALIAS"
+    echo
+
+    echo "${C_BOLD}Pod${C_RESET}"
+    local pod
+    pod=$(find_pod)
+    if [ -n "$pod" ]; then
+        local phase
+        phase=$(kubectl get pod -n "$NAMESPACE" "$pod" -o jsonpath='{.status.phase}' 2>/dev/null)
+        echo "  Name:   $pod"
+        echo "  Phase:  $phase"
+    else
+        warn "  Pod not found"
+    fi
+    echo
+
+    echo "${C_BOLD}Port-forward${C_RESET}"
+    if loop_running; then
+        local pid
+        pid=$(pgrep -f "k8s-pod-forward-loop" | head -1)
+        ok "Loop running (PID: $pid)"
+    else
+        dim "  Loop not running"
+    fi
+
+    if port_in_use; then
+        ok "Port $LOCAL_PORT is listening"
+    else
+        dim "  Port $LOCAL_PORT not listening"
+    fi
+    echo
+
+    echo "${C_BOLD}SSH reachability${C_RESET}"
+    if port_in_use; then
+        local who
+        who=$(ssh -o ConnectTimeout=3 -o BatchMode=yes "$SSH_ALIAS" whoami 2>/dev/null || true)
+        if [ -n "$who" ]; then
+            ok "ssh $SSH_ALIAS works (user: $who)"
+        else
+            warn "Port open but ssh failed. Check ~/.ssh/config"
+        fi
+    else
+        dim "  (port not listening, skipping)"
+    fi
+}
+
+# ────────── 커맨드: ssh ──────────
+cmd_ssh() {
+    require_up
+    exec ssh "$SSH_ALIAS" "$@"
+}
+
+# ────────── 커맨드: shell ──────────
+cmd_shell() {
+    local pod
+    pod=$(find_pod)
+    if [ -z "$pod" ]; then
+        err "No pod found"
+        exit 1
+    fi
+    info "Entering $pod as root..."
+    exec kubectl exec -it -n "$NAMESPACE" "$pod" -- bash
+}
+
+# ────────── 커맨드: logs ──────────
+cmd_logs() {
+    if [ ! -f "$LOG_FILE" ]; then
+        dim "No log file yet at $LOG_FILE"
+        exit 0
+    fi
+    exec tail -f "$LOG_FILE"
+}
+
+# ────────── 커맨드: restart ──────────
+cmd_restart() {
+    cmd_down || true
+    echo
+    cmd_up
+}
+
+# ────────── 커맨드: install ──────────
+cmd_install() {
+    local pod
+    pod=$(find_pod)
+    if [ -z "$pod" ]; then
+        err "No pod found"
+        exit 1
+    fi
+
+    local pubkey_file="$HOME/.ssh/id_ed25519.pub"
+    if [ ! -f "$pubkey_file" ]; then
+        err "SSH public key not found at $pubkey_file"
+        echo "   Generate one: ssh-keygen -t ed25519"
+        exit 1
+    fi
+
+    info "Installing setup-ssh.sh and authorized_keys in pod $pod..."
+    local pubkey
+    pubkey=$(cat "$pubkey_file")
+
+    kubectl exec -i -n "$NAMESPACE" "$pod" -- bash -s <<EOF
+set -e
+mkdir -p /root/.ssh
+cat > /root/.ssh/authorized_keys <<KEYEOF
+$pubkey
+KEYEOF
+chmod 700 /root/.ssh
+chmod 600 /root/.ssh/authorized_keys
+
+cat > /root/setup-ssh.sh <<'SETUPEOF'
+#!/bin/bash
+set -e
+
+echo "[setup] sshd..."
+command -v sshd >/dev/null || (apt-get update -qq && apt-get install -y -qq openssh-server sudo)
+
+mkdir -p /var/run/sshd /root/.ssh
+chmod 700 /root/.ssh
+[ -f /root/.ssh/authorized_keys ] && chmod 600 /root/.ssh/authorized_keys
+sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+ssh-keygen -A 2>/dev/null || true
+
+echo "[setup] dev user..."
+if ! id dev >/dev/null 2>&1; then
+    useradd -u 1000 -s /bin/bash -d /home/dev -M dev
+fi
+mkdir -p /root/dev-home/.ssh /root/dev-home/workspace
+[ -L /home/dev ] || { rm -rf /home/dev; ln -s /root/dev-home /home/dev; }
+cp /root/.ssh/authorized_keys /root/dev-home/.ssh/authorized_keys
+chown -R dev:dev /root/dev-home
+chmod 700 /root/dev-home/.ssh
+chmod 600 /root/dev-home/.ssh/authorized_keys
+
+echo 'dev ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/dev
+chmod 440 /etc/sudoers.d/dev
+
+echo "[setup] (re)starting sshd..."
+pkill sshd 2>/dev/null || true
+sleep 1
+/usr/sbin/sshd
+
+pgrep -x sshd >/dev/null && echo "[setup] ✓ sshd running on port 22" \
+                         || { echo "[setup] ✗ sshd failed" >&2; exit 1; }
+SETUPEOF
+chmod +x /root/setup-ssh.sh
+echo "[install] files in place"
+EOF
+
+    ok "Installed /root/setup-ssh.sh and /root/.ssh/authorized_keys"
+    echo
+
+    if ! grep -q "^Host $SSH_ALIAS$" "$HOME/.ssh/config" 2>/dev/null; then
+        info "Adding '$SSH_ALIAS' to ~/.ssh/config..."
+        mkdir -p "$HOME/.ssh"
+        cat >> "$HOME/.ssh/config" <<EOF
+
+Host $SSH_ALIAS
+    HostName 127.0.0.1
+    Port $LOCAL_PORT
+    User dev
+    IdentityFile ~/.ssh/id_ed25519
+    ServerAliveInterval 30
+    ServerAliveCountMax 3
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+EOF
+        chmod 600 "$HOME/.ssh/config"
+        ok "Added"
+    else
+        dim "  ~/.ssh/config already has '$SSH_ALIAS' entry"
+    fi
+
+    echo
+    ok "${C_BOLD}Install complete.${C_RESET}"
+    echo "  Next: ${C_BOLD}k8s-pod up${C_RESET}"
+    echo "  Then (optional, for Claude Desktop): ${C_BOLD}k8s-pod bootstrap${C_RESET}"
+}
+
+# ────────── 커맨드: bootstrap ──────────
+#
+# Installs Node + Claude Code in pod, then runs `claude` and auto-opens
+# the OAuth URL on the local Mac. User pastes the auth code back in the
+# same terminal. Cleans up on completion.
+#
+cmd_bootstrap() {
+    require_up
+
+    if ! ssh -o ConnectTimeout=5 -o BatchMode=yes "$SSH_ALIAS" true 2>/dev/null; then
+        err "Cannot SSH to $SSH_ALIAS. Run 'k8s-pod up' and verify 'k8s-pod ssh' works."
+        exit 1
+    fi
+
+    info "Checking Node.js and Claude Code in pod (as root)..."
+    local pod
+    pod=$(find_pod)
+
+    kubectl exec -i -n "$NAMESPACE" "$pod" -- bash -s <<'INSTALL_EOF'
+set -e
+
+need_node=false
+need_claude=false
+
+if ! command -v node >/dev/null 2>&1; then
+    need_node=true
+elif [ "$(node -v 2>/dev/null | sed 's/v\([0-9]*\).*/\1/')" -lt 18 ]; then
+    need_node=true
+fi
+
+if ! command -v claude >/dev/null 2>&1; then
+    need_claude=true
+fi
+
+if [ "$need_node" = "true" ]; then
+    echo "[bootstrap] Installing Node.js via nvm..."
+    if [ ! -d "$HOME/.nvm" ]; then
+        curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh 2>/dev/null | bash >/dev/null 2>&1
+    fi
+    export NVM_DIR="$HOME/.nvm"
+    . "$NVM_DIR/nvm.sh"
+    nvm install --lts >/dev/null 2>&1
+    nvm alias default 'lts/*' >/dev/null 2>&1
+    ln -sf "$(which node)" /usr/local/bin/node
+    ln -sf "$(which npm)"  /usr/local/bin/npm
+    echo "[bootstrap] ✓ Node $(node -v)"
+else
+    echo "[bootstrap] ✓ Node already installed: $(node -v)"
+fi
+
+if [ "$need_claude" = "true" ]; then
+    echo "[bootstrap] Installing @anthropic-ai/claude-code..."
+    export NVM_DIR="$HOME/.nvm"
+    [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+    npm install -g @anthropic-ai/claude-code >/dev/null 2>&1
+    ln -sf "$(which claude)" /usr/local/bin/claude
+    echo "[bootstrap] ✓ Claude Code $(claude --version)"
+else
+    echo "[bootstrap] ✓ Claude already installed: $(claude --version)"
+fi
+INSTALL_EOF
+
+    # 이미 dev 유저로 인증돼 있는지 확인
+    info "Checking if dev user is already authenticated..."
+    if ssh -o BatchMode=yes "$SSH_ALIAS" 'claude --print "ping" 2>&1' 2>/dev/null \
+         | head -5 | grep -qiE "hi|hello|pong|how can|assist"; then
+        ok "Already authenticated. Nothing to do."
+        return 0
+    fi
+
+    echo
+    info "Starting OAuth flow in pod..."
+    echo "  ${C_DIM}1. Browser will open automatically when the auth URL appears${C_RESET}"
+    echo "  ${C_DIM}2. Complete login in browser → copy the code${C_RESET}"
+    echo "  ${C_DIM}3. Paste the code here → Enter${C_RESET}"
+    echo "  ${C_DIM}4. Type ${C_BOLD}/exit${C_RESET}${C_DIM} (or Ctrl+D) to finish${C_RESET}"
+    echo
+
+    local url_log="$STATE_DIR/oauth.log"
+    : > "$url_log"
+
+    # 백그라운드 URL 감시자 — tee로 복사된 로그를 tail하며 URL 감지 시 open
+    (
+        local opened=0
+        local waited=0
+        while [ $waited -lt 180 ]; do
+            if [ $opened -eq 0 ]; then
+                # ANSI escape sequence 제거 후 URL 추출
+                local url
+                url=$(sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' "$url_log" 2>/dev/null \
+                      | tr -d '\r' \
+                      | grep -oE 'https://[a-zA-Z0-9.-]*(anthropic\.com|claude\.com|claude\.ai)[^[:space:]"'"'"']*' \
+                      | head -1)
+                if [ -n "$url" ]; then
+                    # 줄바꿈으로 감싸서 claude TUI와 시각적 분리
+                    printf '\n\n\033[32m🌐 Opening in browser:\033[0m\n   %s\n\n' "$url"
+                    open "$url" 2>/dev/null || echo "   (Auto-open failed — copy URL above manually)"
+                    opened=1
+                fi
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+    ) &
+    local watcher_pid=$!
+
+    trap "kill $watcher_pid 2>/dev/null || true; rm -f '$url_log'" EXIT
+
+    # 대화형 claude 실행 — stdin은 사용자 터미널, stdout은 터미널 + 로그에 복사
+    ssh -tt "$SSH_ALIAS" 'claude' 2>&1 | tee -a "$url_log" || true
+
+    kill $watcher_pid 2>/dev/null || true
+    trap - EXIT
+    rm -f "$url_log"
+
+    echo
+    info "Verifying authentication..."
+    sleep 1
+    if ssh -o BatchMode=yes "$SSH_ALIAS" 'claude --print "ping" 2>&1' 2>/dev/null \
+         | head -5 | grep -qiE "hi|hello|pong|how can|assist"; then
+        echo
+        ok "${C_BOLD}Bootstrap complete!${C_RESET} Claude Code is ready in the pod."
+        echo
+        echo "  Test:    ${C_BOLD}k8s-pod ssh${C_RESET}  → then  ${C_BOLD}claude${C_RESET}"
+        echo "  Desktop: Code tab → SSH: $SSH_ALIAS → folder: /home/dev/workspace"
+    else
+        warn "Could not verify authentication automatically. Verify manually:"
+        echo "  ${C_BOLD}k8s-pod ssh${C_RESET}    then    ${C_BOLD}claude --print \"hi\"${C_RESET}"
+    fi
+}
+
+# ────────── 커맨드: doctor ──────────
+cmd_doctor() {
+    echo "${C_BOLD}Environment check${C_RESET}"
+    echo
+
+    if command -v kubectl >/dev/null; then
+        ok "kubectl: $(kubectl version --client -o json 2>/dev/null | grep -o '"gitVersion":"[^"]*"' | head -1 | cut -d'"' -f4)"
+    else
+        err "kubectl not found"
+    fi
+
+    local ctx
+    ctx=$(kubectl config current-context 2>/dev/null || echo "none")
+    echo "  context: $ctx"
+
+    if [ -f "$HOME/.ssh/id_ed25519" ]; then
+        ok "SSH key: ~/.ssh/id_ed25519"
+    else
+        err "SSH key not found. Generate: ssh-keygen -t ed25519"
+    fi
+
+    if grep -q "^Host $SSH_ALIAS$" "$HOME/.ssh/config" 2>/dev/null; then
+        ok "~/.ssh/config has '$SSH_ALIAS'"
+    else
+        warn "~/.ssh/config missing '$SSH_ALIAS' entry. Run: k8s-pod install"
+    fi
+
+    for tool in lsof pgrep pkill open; do
+        command -v $tool >/dev/null && ok "$tool available" || err "$tool not found"
+    done
+
+    echo
+    echo "${C_BOLD}Pod check${C_RESET}"
+    local pod
+    pod=$(find_pod)
+    if [ -n "$pod" ]; then
+        ok "Pod: $pod"
+        kubectl exec -n "$NAMESPACE" "$pod" -- test -f /root/setup-ssh.sh 2>/dev/null \
+            && ok "/root/setup-ssh.sh exists" \
+            || err "/root/setup-ssh.sh missing. Run: k8s-pod install"
+        kubectl exec -n "$NAMESPACE" "$pod" -- test -f /root/.ssh/authorized_keys 2>/dev/null \
+            && ok "/root/.ssh/authorized_keys exists" \
+            || err "/root/.ssh/authorized_keys missing. Run: k8s-pod install"
+        kubectl exec -n "$NAMESPACE" "$pod" -- id dev >/dev/null 2>&1 \
+            && ok "dev user exists" \
+            || warn "dev user missing. Run: k8s-pod up"
+        kubectl exec -n "$NAMESPACE" "$pod" -- test -x /usr/local/bin/claude 2>/dev/null \
+            && ok "/usr/local/bin/claude exists" \
+            || dim "  claude not installed in pod. Run: k8s-pod bootstrap"
+    else
+        err "No pod found with label: $DEPLOY_LABEL"
+    fi
+}
+
+# ────────── 커맨드: help ──────────
+cmd_help() {
+    cat <<EOF
+${C_BOLD}k8s-pod${C_RESET} — SSH tunnel into K8s devcontainer pod
+
+${C_BOLD}Usage:${C_RESET}
+  k8s-pod <command> [args]
+
+${C_BOLD}Setup commands:${C_RESET}
+  ${C_GREEN}install${C_RESET}    SSH setup: inject authorized_keys + setup-ssh.sh + ~/.ssh/config
+  ${C_GREEN}bootstrap${C_RESET}  Install Node + Claude Code in pod, auto-open OAuth URL
+
+${C_BOLD}Runtime commands:${C_RESET}
+  ${C_GREEN}up${C_RESET}         Start sshd in pod + port-forward loop
+  ${C_GREEN}down${C_RESET}       Stop port-forward
+  ${C_GREEN}restart${C_RESET}    down + up
+  ${C_GREEN}status${C_RESET}     Show current state
+  ${C_GREEN}ssh${C_RESET}        SSH into pod as 'dev' (auto-ups if needed)
+  ${C_GREEN}shell${C_RESET}      kubectl exec into pod as root
+  ${C_GREEN}logs${C_RESET}       Tail port-forward log
+
+${C_BOLD}Utility:${C_RESET}
+  ${C_GREEN}doctor${C_RESET}     Diagnose environment
+  ${C_GREEN}help${C_RESET}       Show this
+
+${C_BOLD}First-time setup:${C_RESET}
+  1. k8s-pod install       # SSH 환경 구축
+  2. k8s-pod up            # 포워딩 시작
+  3. k8s-pod bootstrap     # Node + Claude + OAuth 인증 (브라우저 자동 오픈)
+
+${C_BOLD}Daily use:${C_RESET}
+  k8s-pod up               # 작업 시작
+  k8s-pod ssh              # 터미널 작업
+  k8s-pod down             # 작업 종료
+
+${C_BOLD}Claude Desktop:${C_RESET}
+  Code tab → Environment: SSH → host '$SSH_ALIAS' → folder: /home/dev/workspace
+
+State dir: $STATE_DIR
+EOF
+}
+
+# ────────── 디스패치 ──────────
+case "${1:-help}" in
+    up)        shift; cmd_up "$@" ;;
+    down)      shift; cmd_down "$@" ;;
+    restart)   shift; cmd_restart "$@" ;;
+    status)    shift; cmd_status "$@" ;;
+    ssh)       shift; cmd_ssh "$@" ;;
+    shell)     shift; cmd_shell "$@" ;;
+    logs)      shift; cmd_logs "$@" ;;
+    install)   shift; cmd_install "$@" ;;
+    bootstrap) shift; cmd_bootstrap "$@" ;;
+    doctor)    shift; cmd_doctor "$@" ;;
+    help|-h|--help) cmd_help ;;
+    *)
+        err "Unknown command: $1"
+        echo
+        cmd_help
+        exit 1
+        ;;
+esac
